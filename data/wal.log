@@ -1,4 +1,0 @@
-{"index":1,"term":0,"command":{"op":"create_db","database":"demo"}}
-{"index":2,"term":0,"command":{"op":"create_table","database":"demo","table":"users"}}
-{"index":3,"term":0,"command":{"op":"put","database":"demo","table":"users","key":"1","value":{"name":"Gyeongmin Go","role":"builder","alias":"gyeongm"}}}
-{"index":4,"term":0,"command":{"op":"put","database":"demo","table":"users","key":"2","value":{"name":"Park","role":"engineer"}}}
