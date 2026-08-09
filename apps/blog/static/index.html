@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Contrabass Blog</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #0d1117;
+            color: #c9d1d9;
+            line-height: 1.6;
+            padding: 2rem;
+            max-width: 800px;
+            margin: 0 auto;
+        }
+        header {
+            border-bottom: 1px solid #30363d;
+            padding-bottom: 1rem;
+            margin-bottom: 2rem;
+        }
+        header h1 { color: #58a6ff; font-size: 1.8rem; }
+        header p { color: #8b949e; margin-top: 0.3rem; }
+        .stats { color: #8b949e; font-size: 0.85rem; margin-top: 0.5rem; }
+        
+        .post-card {
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 8px;
+            padding: 1.5rem;
+            margin-bottom: 1.5rem;
+            cursor: pointer;
+            transition: border-color 0.2s;
+        }
+        .post-card:hover { border-color: #58a6ff; }
+        .post-card h2 { color: #58a6ff; font-size: 1.3rem; margin-bottom: 0.5rem; }
+        .post-card .meta { color: #8b949e; font-size: 0.85rem; }
+        .post-card .preview { margin-top: 0.8rem; color: #c9d1d9; }
+        .post-card .tags { margin-top: 0.8rem; }
+        .tag {
+            display: inline-block;
+            background: #1f6feb33;
+            color: #58a6ff;
+            padding: 2px 8px;
+            border-radius: 12px;
+            font-size: 0.75rem;
+            margin-right: 4px;
+        }
+
+        .post-detail { display: none; }
+        .post-detail.active { display: block; }
+        .post-detail .back { color: #58a6ff; cursor: pointer; margin-bottom: 1rem; display: inline-block; }
+        .post-detail .back:hover { text-decoration: underline; }
+        .post-detail h1 { color: #f0f6fc; font-size: 1.6rem; margin-bottom: 0.5rem; }
+        .post-detail .content { margin: 1.5rem 0; white-space: pre-wrap; }
+
+        .comments { margin-top: 2rem; border-top: 1px solid #30363d; padding-top: 1rem; }
+        .comments h3 { color: #f0f6fc; margin-bottom: 1rem; }
+        .comment {
+            background: #0d1117;
+            border: 1px solid #30363d;
+            border-radius: 6px;
+            padding: 1rem;
+            margin-bottom: 0.8rem;
+        }
+        .comment .author { color: #58a6ff; font-weight: 600; }
+        .comment .time { color: #8b949e; font-size: 0.8rem; margin-left: 0.5rem; }
+
+        .new-post, .new-comment {
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 8px;
+            padding: 1.5rem;
+            margin-top: 1.5rem;
+        }
+        .new-post h3, .new-comment h3 { color: #f0f6fc; margin-bottom: 1rem; }
+        input, textarea {
+            width: 100%;
+            background: #0d1117;
+            border: 1px solid #30363d;
+            border-radius: 6px;
+            color: #c9d1d9;
+            padding: 0.6rem;
+            margin-bottom: 0.8rem;
+            font-family: inherit;
+            font-size: 0.95rem;
+        }
+        textarea { min-height: 120px; resize: vertical; }
+        input:focus, textarea:focus { outline: none; border-color: #58a6ff; }
+        button {
+            background: #238636;
+            color: #fff;
+            border: none;
+            border-radius: 6px;
+            padding: 0.6rem 1.2rem;
+            cursor: pointer;
+            font-size: 0.9rem;
+        }
+        button:hover { background: #2ea043; }
+        button.secondary { background: #30363d; }
+        button.secondary:hover { background: #484f58; }
+
+        .journal { margin-top: 2rem; }
+        .journal pre {
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 6px;
+            padding: 1rem;
+            overflow-x: auto;
+            font-size: 0.8rem;
+            color: #8b949e;
+            max-height: 300px;
+            overflow-y: auto;
+        }
+        
+        #post-list, #post-detail-view { transition: opacity 0.2s; }
+        .hidden { display: none; }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>🎸 Contrabass Blog</h1>
+        <p>A journal-based blog powered by a hand-built distributed database</p>
+        <div class="stats" id="stats">Loading...</div>
+    </header>
+
+    <!-- Post List View -->
+    <div id="post-list">
+        <div id="posts"></div>
+
+        <div class="new-post">
+            <h3>✍️ New Post</h3>
+            <input type="text" id="new-title" placeholder="Title">
+            <input type="text" id="new-slug" placeholder="slug (url-friendly)">
+            <input type="text" id="new-tags" placeholder="Tags (comma separated)">
+            <textarea id="new-content" placeholder="Write your post..."></textarea>
+            <button onclick="createPost()">Publish</button>
+        </div>
+
+        <div class="journal">
+            <h3>📜 Journal <button class="secondary" onclick="loadJournal()">Refresh</button></h3>
+            <pre id="journal">Loading...</pre>
+        </div>
+    </div>
+
+    <!-- Post Detail View -->
+    <div id="post-detail-view" class="hidden">
+        <span class="back" onclick="showList()">← Back to posts</span>
+        <div id="post-detail"></div>
+        <div class="comments">
+            <h3>💬 Comments</h3>
+            <div id="comments"></div>
+            <div class="new-comment" style="margin-top:1rem">
+                <input type="text" id="comment-author" placeholder="Your name">
+                <textarea id="comment-content" placeholder="Write a comment..." style="min-height:60px"></textarea>
+                <button onclick="addComment()">Comment</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let currentSlug = null;
+
+        async function api(path, opts) {
+            const res = await fetch('/api' + path, opts);
+            return res.json();
+        }
+
+        async function loadPosts() {
+            const posts = await api('/posts');
+            const html = posts.map(p => `
+                <div class="post-card" onclick="viewPost('${p.slug}')">
+                    <h2>${esc(p.title)}</h2>
+                    <div class="meta">by ${esc(p.author)} · ${timeAgo(p.created_at)}</div>
+                    <div class="preview">${esc(p.content.substring(0, 150))}${p.content.length > 150 ? '...' : ''}</div>
+                    <div class="tags">${(p.tags||[]).map(t => `<span class="tag">${esc(t)}</span>`).join('')}</div>
+                </div>
+            `).join('');
+            document.getElementById('posts').innerHTML = html || '<p style="color:#8b949e">No posts yet. Write one below!</p>';
+        }
+
+        async function loadStatus() {
+            const s = await api('/status');
+            document.getElementById('stats').textContent = 
+                `${s.posts} posts · ${s.comments} comments · ${s.log_length} journal entries`;
+        }
+
+        async function loadJournal() {
+            const data = await api('/journal');
+            const lines = data.entries.map(e => {
+                const cmd = e.command;
+                return `[${e.index}] ${cmd.op} ${cmd.table||''} ${cmd.key||''}`;
+            }).join('\n');
+            document.getElementById('journal').textContent = `Total: ${data.total} entries\n\n${lines}`;
+        }
+
+        async function createPost() {
+            const title = document.getElementById('new-title').value;
+            const slug = document.getElementById('new-slug').value || title.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+            const content = document.getElementById('new-content').value;
+            const tags = document.getElementById('new-tags').value.split(',').map(t => t.trim()).filter(Boolean);
+
+            if (!title || !content) return alert('Title and content required');
+
+            await api('/posts', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({ slug, title, content, tags, author: 'gyeongm' })
+            });
+
+            document.getElementById('new-title').value = '';
+            document.getElementById('new-slug').value = '';
+            document.getElementById('new-content').value = '';
+            document.getElementById('new-tags').value = '';
+            loadPosts();
+            loadStatus();
+            loadJournal();
+        }
+
+        async function viewPost(slug) {
+            currentSlug = slug;
+            const post = await api('/posts/' + slug);
+            document.getElementById('post-detail').innerHTML = `
+                <h1>${esc(post.title)}</h1>
+                <div class="meta" style="color:#8b949e;margin-bottom:1rem">
+                    by ${esc(post.author)} · ${new Date(post.created_at).toLocaleDateString()}
+                    ${(post.tags||[]).map(t => `<span class="tag">${esc(t)}</span>`).join('')}
+                </div>
+                <div class="content">${esc(post.content)}</div>
+            `;
+            await loadComments(slug);
+            document.getElementById('post-list').classList.add('hidden');
+            document.getElementById('post-detail-view').classList.remove('hidden');
+        }
+
+        async function loadComments(slug) {
+            const comments = await api('/posts/' + slug + '/comments');
+            const html = comments.map(c => `
+                <div class="comment">
+                    <span class="author">${esc(c.author)}</span>
+                    <span class="time">${timeAgo(c.created_at)}</span>
+                    <p style="margin-top:0.4rem">${esc(c.content)}</p>
+                </div>
+            `).join('');
+            document.getElementById('comments').innerHTML = html || '<p style="color:#8b949e">No comments yet.</p>';
+        }
+
+        async function addComment() {
+            const author = document.getElementById('comment-author').value || 'anonymous';
+            const content = document.getElementById('comment-content').value;
+            if (!content) return;
+
+            await api('/posts/' + currentSlug + '/comments', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({ author, content })
+            });
+
+            document.getElementById('comment-content').value = '';
+            loadComments(currentSlug);
+            loadStatus();
+        }
+
+        function showList() {
+            document.getElementById('post-list').classList.remove('hidden');
+            document.getElementById('post-detail-view').classList.add('hidden');
+            loadPosts();
+            loadJournal();
+        }
+
+        function esc(s) { 
+            const d = document.createElement('div'); 
+            d.textContent = s; 
+            return d.innerHTML; 
+        }
+
+        function timeAgo(dateStr) {
+            const diff = Date.now() - new Date(dateStr).getTime();
+            const mins = Math.floor(diff / 60000);
+            if (mins < 1) return 'just now';
+            if (mins < 60) return mins + 'm ago';
+            const hrs = Math.floor(mins / 60);
+            if (hrs < 24) return hrs + 'h ago';
+            return Math.floor(hrs / 24) + 'd ago';
+        }
+
+        // Init
+        loadPosts();
+        loadStatus();
+        loadJournal();
+    </script>
+</body>
+</html>

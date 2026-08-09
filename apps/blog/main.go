@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 
 	"github.com/gyeongm/contrabass/raft"
 	"github.com/gyeongm/contrabass/storage"
@@ -92,6 +93,10 @@ func main() {
 		})
 	})
 
+	// Static files (frontend)
+	staticDir := filepath.Join(getExeDir(), "static")
+	mux.Handle("GET /", http.FileServer(http.Dir(staticDir)))
+
 	addr := fmt.Sprintf(":%d", *port)
 	fmt.Printf("Blog listening on http://localhost%s\n", addr)
 	fmt.Println("  GET  /api/posts")
@@ -139,4 +144,12 @@ func countKeys(sm *storage.StateMachine, db, table string) int {
 		return 0
 	}
 	return len(keys)
+}
+
+func getExeDir() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return "."
+	}
+	return filepath.Dir(exe)
 }
