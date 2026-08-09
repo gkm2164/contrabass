@@ -1,0 +1,28 @@
+services:
+  node1:
+    build: .
+    command: ["-id", "1", "-port", "8080", "-peers", "2:node2:8080,3:node3:8080"]
+    ports:
+      - "8081:8080"
+    networks:
+      - cbnet
+
+  node2:
+    build: .
+    command: ["-id", "2", "-port", "8080", "-peers", "1:node1:8080,3:node3:8080"]
+    ports:
+      - "8082:8080"
+    networks:
+      - cbnet
+
+  node3:
+    build: .
+    command: ["-id", "3", "-port", "8080", "-peers", "1:node1:8080,2:node2:8080"]
+    ports:
+      - "8083:8080"
+    networks:
+      - cbnet
+
+networks:
+  cbnet:
+    driver: bridge
