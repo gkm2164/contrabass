@@ -147,10 +147,18 @@ func (s *ClusterServer) proposeAndRespond(w http.ResponseWriter, cmd storage.Com
 // --- Read handlers ---
 
 func (s *ClusterServer) handleListDatabases(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("consistency") == "strong" && !s.node.IsLeader() {
+		s.redirectToLeader(w, r)
+		return
+	}
 	writeJSON(w, http.StatusOK, s.sm.ListDatabases())
 }
 
 func (s *ClusterServer) handleListTables(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("consistency") == "strong" && !s.node.IsLeader() {
+		s.redirectToLeader(w, r)
+		return
+	}
 	db := r.PathValue("database")
 	tables, err := s.sm.ListTables(db)
 	if err != nil {
@@ -161,6 +169,10 @@ func (s *ClusterServer) handleListTables(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *ClusterServer) handleListKeys(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("consistency") == "strong" && !s.node.IsLeader() {
+		s.redirectToLeader(w, r)
+		return
+	}
 	db := r.PathValue("database")
 	table := r.PathValue("table")
 	keys, err := s.sm.ListKeys(db, table)
@@ -171,11 +183,35 @@ func (s *ClusterServer) handleListKeys(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, keys)
 }
 
+func (s *ClusterServer) redirectToLeader(w http.ResponseWriter, r *http.Request) {
+	leaderAddr := s.node.LeaderAddr()
+	if leaderAddr != "" {
+		target := fmt.Sprintf("http://%s%s", leaderAddr, r.URL.RequestURI())
+		http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+	} else {
+		writeError(w, http.StatusServiceUnavailable, "no leader elected")
+	}
+}
+
 func (s *ClusterServer) handleGet(w http.ResponseWriter, r *http.Request) {
 	db := r.PathValue("database")
 	table := r.PathValue("table")
 	key := r.PathValue("key")
 
+	// Strong consistency: redirect to leader
+	if r.URL.Query().Get("consistency") == "strong" {
+		if !s.node.IsLeader() {
+			leaderAddr := s.node.LeaderAddr()
+			if leaderAddr != "" {
+				http.Redirect(w, r, fmt.Sprintf("http://%s%s?consistency=strong", leaderAddr, r.URL.Path), http.StatusTemporaryRedirect)
+			} else {
+				writeError(w, http.StatusServiceUnavailable, "no leader elected")
+			}
+			return
+		}
+	}
+
+	// Default: read from local state machine (eventual consistency)
 	doc, err := s.sm.Get(db, table, key)
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") {
@@ -186,6 +222,10 @@ func (s *ClusterServer) handleGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Consistency", "eventual")
+	if s.node.IsLeader() {
+		w.Header().Set("X-Consistency", "strong")
+	}
 	w.Write(doc)
 }
 

@@ -131,6 +131,64 @@ func (w *WAL) Truncate() error {
 	return nil
 }
 
+// TruncateBefore removes all entries with index <= snapshotIndex.
+// Rewrites the WAL file keeping only entries after the snapshot.
+func (w *WAL) TruncateBefore(snapshotIndex uint64) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	// Read all current entries
+	if _, err := w.file.Seek(0, 0); err != nil {
+		return fmt.Errorf("wal: seek: %w", err)
+	}
+
+	var keep []raft.LogEntry
+	scanner := bufio.NewScanner(w.file)
+	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
+
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var entry raft.LogEntry
+		if err := json.Unmarshal(line, &entry); err != nil {
+			continue
+		}
+		if entry.Index > snapshotIndex {
+			keep = append(keep, entry)
+		}
+	}
+
+	// Rewrite the file with only kept entries
+	path := w.file.Name()
+	w.file.Close()
+
+	f, err := os.Create(path)
+	if err != nil {
+		return fmt.Errorf("wal: truncate create: %w", err)
+	}
+
+	enc := json.NewEncoder(f)
+	for _, entry := range keep {
+		if err := enc.Encode(entry); err != nil {
+			f.Close()
+			return fmt.Errorf("wal: truncate encode: %w", err)
+		}
+	}
+
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return fmt.Errorf("wal: truncate sync: %w", err)
+	}
+
+	w.file = f
+	w.encoder = json.NewEncoder(f)
+
+	fmt.Printf("[wal] Truncated entries <= %d (%d entries remaining)\n", snapshotIndex, len(keep))
+	return nil
+}
+
 // Close closes the WAL file.
 func (w *WAL) Close() error {
 	w.mu.Lock()

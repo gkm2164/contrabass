@@ -19,6 +19,7 @@ func main() {
 	nodeID := flag.Int("id", 1, "Node ID")
 	peersFlag := flag.String("peers", "", "Comma-separated peer addresses (id:host:port)")
 	dataDir := flag.String("data", "", "Data directory for persistence (empty = in-memory only)")
+	snapThresholdFlag := flag.Int("snapshot-threshold", 1000, "Create snapshot every N log entries")
 	flag.Parse()
 
 	fmt.Println("=== Contrabass ===")
@@ -29,12 +30,21 @@ func main() {
 	// --- Persistence setup ---
 	var wal *storage.WAL
 	var metaStore *storage.MetaStore
+	var snapMgr *storage.SnapshotManager
+	snapshotThreshold := uint64(*snapThresholdFlag) // snapshot every N entries
 
 	if *dataDir != "" {
 		fmt.Printf("Data directory: %s\n", *dataDir)
 
-		// Initialize WAL
+		// Initialize Snapshot Manager
 		var err error
+		snapMgr, err = storage.NewSnapshotManager(*dataDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error opening snapshot manager: %v\n", err)
+			os.Exit(1)
+		}
+
+		// Initialize WAL
 		wal, err = storage.NewWAL(*dataDir)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error opening WAL: %v\n", err)
@@ -49,22 +59,46 @@ func main() {
 			os.Exit(1)
 		}
 
-		// --- Recovery: replay WAL ---
+		// --- Recovery: load snapshot first, then replay WAL ---
+		snapData, err := snapMgr.LoadLatest()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error loading snapshot: %v\n", err)
+			os.Exit(1)
+		}
+
+		var snapshotLastIndex uint64
+		if snapData != nil {
+			fmt.Printf("Restoring snapshot (index %d, term %d)...\n",
+				snapData.Meta.LastIncludedIndex, snapData.Meta.LastIncludedTerm)
+			snapMgr.Restore(sm, snapData)
+			snapshotLastIndex = snapData.Meta.LastIncludedIndex
+			// Set log index to snapshot point
+			log.SetStartIndex(snapshotLastIndex)
+			fmt.Printf("Snapshot restored. State at index %d\n", snapshotLastIndex)
+		}
+
+		// Replay WAL (only entries after snapshot)
 		entries, err := wal.ReadAll()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error reading WAL: %v\n", err)
 			os.Exit(1)
 		}
-		if len(entries) > 0 {
-			fmt.Printf("Recovering: replaying %d log entries...\n", len(entries))
-			for _, entry := range entries {
-				log.AppendEntry(entry)
-				var cmd storage.Command
-				if err := json.Unmarshal(entry.Command, &cmd); err == nil {
-					sm.Apply(cmd)
-				}
+		replayCount := 0
+		for _, entry := range entries {
+			if entry.Index <= snapshotLastIndex {
+				continue // already in snapshot
 			}
-			fmt.Printf("Recovery complete. Last index: %d\n", log.LastIndex())
+			log.AppendEntry(entry)
+			var cmd storage.Command
+			if err := json.Unmarshal(entry.Command, &cmd); err == nil {
+				sm.Apply(cmd)
+			}
+			replayCount++
+		}
+		if replayCount > 0 {
+			fmt.Printf("Replayed %d WAL entries (after snapshot). Last index: %d\n", replayCount, log.LastIndex())
+		} else if snapData != nil {
+			fmt.Printf("No WAL entries to replay after snapshot.\n")
 		}
 	} else {
 		fmt.Println("Mode: in-memory (no persistence)")
@@ -80,6 +114,14 @@ func main() {
 		// Wrap with WAL if available
 		if wal != nil {
 			server.SetWAL(wal)
+		}
+		if snapMgr != nil {
+			lastSnapIdx := uint64(0)
+			if meta := snapMgr.LatestMeta(); meta != nil {
+				lastSnapIdx = meta.LastIncludedIndex
+			}
+			server.SetSnapshotManager(snapMgr, lastSnapIdx)
+			server.SetSnapshotThreshold(snapshotThreshold)
 		}
 		if err := server.Start(*port); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)

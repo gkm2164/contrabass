@@ -14,19 +14,33 @@ import (
 
 // Server handles HTTP requests and routes writes through the log.
 type Server struct {
-	log *raft.Log
-	sm  *storage.StateMachine
-	wal *storage.WAL
+	log     *raft.Log
+	sm      *storage.StateMachine
+	wal     *storage.WAL
+	snapMgr *storage.SnapshotManager
+	snapThreshold uint64 // snapshot every N entries since last snapshot
+	lastSnapshotIndex uint64
 }
 
 // NewServer creates a new API server.
 func NewServer(log *raft.Log, sm *storage.StateMachine) *Server {
-	return &Server{log: log, sm: sm}
+	return &Server{log: log, sm: sm, snapThreshold: 1000}
 }
 
 // SetWAL enables WAL persistence for the standalone server.
 func (s *Server) SetWAL(wal *storage.WAL) {
 	s.wal = wal
+}
+
+// SetSnapshotManager enables periodic snapshotting.
+func (s *Server) SetSnapshotManager(mgr *storage.SnapshotManager, lastSnapIndex uint64) {
+	s.snapMgr = mgr
+	s.lastSnapshotIndex = lastSnapIndex
+}
+
+// SetSnapshotThreshold sets how many entries between snapshots.
+func (s *Server) SetSnapshotThreshold(n uint64) {
+	s.snapThreshold = n
 }
 
 // Handler returns the HTTP handler with all routes.
@@ -143,6 +157,41 @@ func (s *Server) proposeAndRespond(w http.ResponseWriter, cmd storage.Command) {
 		"index":  entry.Index,
 		"result": result,
 	})
+
+	// 5. Maybe trigger snapshot (async-ish, after response)
+	s.maybeSnapshot(entry.Index)
+}
+
+// maybeSnapshot checks if it's time to create a snapshot.
+func (s *Server) maybeSnapshot(currentIndex uint64) {
+	if s.snapMgr == nil || s.wal == nil {
+		return
+	}
+	if currentIndex-s.lastSnapshotIndex < s.snapThreshold {
+		return
+	}
+
+	// Time to snapshot
+	entry, ok := s.log.Get(currentIndex)
+	if !ok {
+		return
+	}
+
+	meta, err := s.snapMgr.Create(s.sm, currentIndex, entry.Term)
+	if err != nil {
+		fmt.Printf("[snapshot] Error creating snapshot: %v\n", err)
+		return
+	}
+
+	// Truncate WAL (keep only entries after snapshot)
+	if err := s.wal.TruncateBefore(meta.LastIncludedIndex); err != nil {
+		fmt.Printf("[snapshot] Error truncating WAL: %v\n", err)
+		return
+	}
+
+	// Compact in-memory log
+	s.log.CompactBefore(meta.LastIncludedIndex)
+	s.lastSnapshotIndex = meta.LastIncludedIndex
 }
 
 // --- Read handlers (direct from state machine) ---
