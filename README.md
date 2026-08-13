@@ -6,11 +6,17 @@ Like its namesake instrument that provides the harmonic foundation for an orches
 
 ## Features
 
-- **Log-driven architecture** — All mutations go through an append-only log before reaching the state machine
+- **Log-driven architecture** — All mutations go through an append-only log before reaching the state machine (`state = fold(log)`)
 - **Raft consensus** — Leader election, log replication, and automatic failover
 - **Hierarchical data model** — `/database/table/key` structure (like a lightweight document store)
 - **WAL persistence** — Crash recovery via Write-Ahead Log replay
+- **Snapshot + log compaction** — Periodic snapshots, WAL truncation, fast recovery
+- **MVCC** — Multi-version concurrency control with time-travel reads (`GET ?at=N`)
+- **Conditional writes** — Optimistic concurrency control (`PUT ?if-version=N`, 409 on conflict)
+- **Journal-driven transactions** — `BEGIN/READ/WRITE/COMMIT/ABORT` with snapshot isolation
+- **Follower reads** — Any node serves reads (eventual consistency), `?consistency=strong` for leader reads
 - **HTTP API** — Simple JSON REST interface
+- **Embedded mode** — Use as a library (blog app example included)
 
 ## Quick Start
 
@@ -145,6 +151,42 @@ Client (HTTP JSON)
 └─────────────┘
 ```
 
+## MVCC & Transactions
+
+```bash
+# Write a value (version tracked automatically)
+curl -X PUT localhost:8080/db/bank/accounts/alice -d '{"balance":1000}'
+# -> {"index":3,"ok":true,"result":{"put":"bank/accounts/alice","version":3}}
+
+# Read with version info
+curl localhost:8080/db/bank/accounts/alice
+# -> {"value":{"balance":1000},"version":3,"created_at":3}
+
+# Conditional write (OCC)
+curl -X PUT 'localhost:8080/db/bank/accounts/alice?if-version=3' -d '{"balance":900}'
+# -> success (version=4)
+
+curl -X PUT 'localhost:8080/db/bank/accounts/alice?if-version=3' -d '{"balance":800}'
+# -> 409 {"error":"version conflict: expected 3, actual 4"}
+
+# Time-travel read (MVCC)
+curl 'localhost:8080/db/bank/accounts/alice?at=3'
+# -> {"value":{"balance":1000},"version":3}  (historical value!)
+
+# Transaction session
+curl -X POST localhost:8080/tx/begin
+# -> {"tx_id":5,"read_version":4}
+
+curl -X POST localhost:8080/tx/5/read -d '{"database":"bank","table":"accounts","key":"alice"}'
+# -> {"value":{"balance":900},"version":4}  (snapshot read)
+
+curl -X POST localhost:8080/tx/5/write -d '{"database":"bank","table":"accounts","key":"alice","value":{"balance":800}}'
+# -> {"buffered":true,"tx_id":5,"writes":1}
+
+curl -X POST localhost:8080/tx/5/commit
+# -> {"ok":true,"tx_id":5,"applied":1}  (or 409 conflict if someone else modified alice)
+```
+
 ## Testing
 
 ```bash
@@ -209,10 +251,21 @@ cat ./mydata/wal.log
 - [x] Phase 1 — Log-driven single node with HTTP API
 - [x] Phase 2 — Raft leader election + log replication + failover
 - [x] Phase 3 — WAL persistence + crash recovery
-- [ ] Phase 4 — Snapshot + log compaction
-- [ ] Phase 5 — Conditional writes + transactions
-- [ ] Phase 6 — MVCC (multi-version concurrency control)
-- [ ] Phase 7 — Multi-Raft (per-table sharding)
+- [x] Phase 4 — Snapshot + log compaction
+- [x] Phase 5 — Per-row versioning + conditional writes (OCC)
+- [x] Phase 6 — MVCC + journal-driven transactions
+- [ ] Phase 7 — B+ Tree index (disk-based, range queries)
+- [ ] Phase 8 — Page manager + buffer pool (disk-resident storage)
+- [ ] Phase 9 — Schema + typed rows (CREATE TABLE)
+- [ ] Phase 10 — SQL parser (SELECT, INSERT, UPDATE, DELETE, WHERE)
+- [ ] Phase 11 — Query planner + executor (index scan, filter, sort, join)
+- [ ] Phase 12 — Multi-Raft (per-table sharding)
+
+## Also Available
+
+- **Scala FP version** — Pure functional implementation (`scala/` directory, [PR #2](https://github.com/gkm2164/contrabass/pull/2))
+- **Blog app** — Embedded contrabass powering a journal-based blog (`apps/blog/`)
+- **Load test** — Throughput + correctness benchmarks (`bench/`)
 
 ## License
 
