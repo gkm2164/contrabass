@@ -30,7 +30,7 @@ type DatabaseSnapshot struct {
 
 // TableSnapshot is the serialized form of a Table.
 type TableSnapshot struct {
-	Documents map[string]json.RawMessage `json:"documents"`
+	Documents map[string]*Document `json:"documents"`
 }
 
 // SnapshotManager handles creating, saving, loading, and cleaning snapshots.
@@ -58,7 +58,7 @@ func (m *SnapshotManager) Create(sm *StateMachine, lastIndex uint64, lastTerm ui
 		}
 		for tblName, tbl := range db.Tables {
 			tblSnap := &TableSnapshot{
-				Documents: make(map[string]json.RawMessage),
+				Documents: make(map[string]*Document),
 			}
 			for k, v := range tbl.Documents {
 				tblSnap.Documents[k] = v
@@ -148,7 +148,7 @@ func (m *SnapshotManager) Restore(sm *StateMachine, data *SnapshotData) {
 		for tblName, tblSnap := range dbSnap.Tables {
 			tbl := &Table{
 				Name:      tblName,
-				Documents: make(map[string]json.RawMessage),
+				Documents: make(map[string]*Document),
 			}
 			for k, v := range tblSnap.Documents {
 				tbl.Documents[k] = v

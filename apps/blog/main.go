@@ -44,7 +44,7 @@ func main() {
 			log.AppendEntry(entry)
 			var cmd storage.Command
 			if err := json.Unmarshal(entry.Command, &cmd); err == nil {
-				sm.Apply(cmd)
+				sm.Apply(cmd, entry.Index)
 			}
 		}
 		fmt.Printf("Recovery complete. %d entries replayed.\n", len(entries))
@@ -133,7 +133,7 @@ func initBlogSchema(log *raft.Log, sm *storage.StateMachine, wal *storage.WAL) {
 		if wal != nil {
 			wal.Append(entry)
 		}
-		sm.Apply(cmd)
+		sm.Apply(cmd, entry.Index)
 	}
 	fmt.Println("Blog schema ready (blog/posts, blog/comments, blog/authors)")
 }

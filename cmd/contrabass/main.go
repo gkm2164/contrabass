@@ -91,7 +91,7 @@ func main() {
 			log.AppendEntry(entry)
 			var cmd storage.Command
 			if err := json.Unmarshal(entry.Command, &cmd); err == nil {
-				sm.Apply(cmd)
+				sm.Apply(cmd, entry.Index)
 			}
 			replayCount++
 		}
@@ -147,7 +147,7 @@ func main() {
 			if err := json.Unmarshal(entry.Command, &cmd); err != nil {
 				return
 			}
-			sm.Apply(cmd)
+			sm.Apply(cmd, entry.Index)
 		}
 
 		node := raft.NewRaftNode(cfg, log, transport, applyFn)

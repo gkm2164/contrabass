@@ -38,7 +38,7 @@ func (b *BlogServer) propose(cmd storage.Command) error {
 	}
 
 	// Apply to state machine
-	_, err = b.sm.Apply(cmd)
+	_, err = b.sm.Apply(cmd, entry.Index)
 	return err
 }
 
@@ -58,7 +58,7 @@ func (b *BlogServer) handleListPosts(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		var p Post
-		json.Unmarshal(doc, &p)
+		json.Unmarshal(doc.Current.Value, &p)
 		posts = append(posts, p)
 	}
 
@@ -78,7 +78,7 @@ func (b *BlogServer) handleGetPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Write(doc)
+	w.Write(doc.Current.Value)
 }
 
 func (b *BlogServer) handleCreatePost(w http.ResponseWriter, r *http.Request) {
@@ -124,7 +124,7 @@ func (b *BlogServer) handleUpdatePost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var p Post
-	json.Unmarshal(existing, &p)
+	json.Unmarshal(existing.Current.Value, &p)
 
 	// Merge updates
 	var updates Post
@@ -193,7 +193,7 @@ func (b *BlogServer) handleListComments(w http.ResponseWriter, r *http.Request) 
 			continue
 		}
 		var c Comment
-		json.Unmarshal(doc, &c)
+		json.Unmarshal(doc.Current.Value, &c)
 		comments = append(comments, c)
 	}
 
