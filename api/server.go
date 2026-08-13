@@ -17,6 +17,7 @@ type Server struct {
 	log     *raft.Log
 	sm      *storage.StateMachine
 	wal     *storage.WAL
+	txMgr   *storage.TxManager
 	snapMgr *storage.SnapshotManager
 	snapThreshold uint64 // snapshot every N entries since last snapshot
 	lastSnapshotIndex uint64
@@ -24,7 +25,7 @@ type Server struct {
 
 // NewServer creates a new API server.
 func NewServer(log *raft.Log, sm *storage.StateMachine) *Server {
-	return &Server{log: log, sm: sm, snapThreshold: 1000}
+	return &Server{log: log, sm: sm, txMgr: storage.NewTxManager(), snapThreshold: 1000}
 }
 
 // SetWAL enables WAL persistence for the standalone server.
@@ -66,6 +67,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /db/{database}/{table}/{key}", s.handlePut)
 	mux.HandleFunc("GET /db/{database}/{table}/{key}", s.handleGet)
 	mux.HandleFunc("DELETE /db/{database}/{table}/{key}", s.handleDelete)
+
+	// Transactions (MVCC, journal-driven)
+	mux.HandleFunc("POST /tx/begin", s.handleTxBegin)
+	mux.HandleFunc("POST /tx/{txID}/read", s.handleTxRead)
+	mux.HandleFunc("POST /tx/{txID}/write", s.handleTxWrite)
+	mux.HandleFunc("POST /tx/{txID}/delete", s.handleTxDelete)
+	mux.HandleFunc("POST /tx/{txID}/commit", s.handleTxCommit)
+	mux.HandleFunc("POST /tx/{txID}/abort", s.handleTxAbort)
+	mux.HandleFunc("GET /tx/status", s.handleTxStatus)
+
+	// GC
+	mux.HandleFunc("POST /gc", s.handleGC)
+	mux.HandleFunc("GET /gc/status", s.handleGCStatus)
 
 	return mux
 }
@@ -109,20 +123,41 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.proposeAndRespond(w, storage.Command{
-		Op:       "put",
-		Database: db,
-		Table:    table,
-		Key:      key,
-		Value:    body,
-	})
+	cmd := storage.Command{
+		Op: "put", Database: db, Table: table, Key: key, Value: body,
+	}
+
+	// Conditional write: ?if-version=N
+	if v := r.URL.Query().Get("if-version"); v != "" {
+		ver, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid if-version value")
+			return
+		}
+		cmd.IfVersion = &ver
+	}
+
+	s.proposeAndRespond(w, cmd)
 }
 
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	db := r.PathValue("database")
 	table := r.PathValue("table")
 	key := r.PathValue("key")
-	s.proposeAndRespond(w, storage.Command{Op: "delete", Database: db, Table: table, Key: key})
+
+	cmd := storage.Command{Op: "delete", Database: db, Table: table, Key: key}
+
+	// Conditional delete: ?if-version=N
+	if v := r.URL.Query().Get("if-version"); v != "" {
+		ver, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid if-version value")
+			return
+		}
+		cmd.IfVersion = &ver
+	}
+
+	s.proposeAndRespond(w, cmd)
 }
 
 // proposeAndRespond appends the command to the log, applies it, and responds.
@@ -144,9 +179,17 @@ func (s *Server) proposeAndRespond(w http.ResponseWriter, cmd storage.Command) {
 		}
 	}
 
-	// 3. Apply to state machine
-	result, err := s.sm.Apply(cmd)
+	// 3. Apply to state machine (with log index for versioning)
+	result, err := s.sm.Apply(cmd, entry.Index)
 	if err != nil {
+		// Check for conditional write conflict
+		if _, ok := err.(*storage.ConflictError); ok {
+			writeJSON(w, http.StatusConflict, map[string]interface{}{
+				"ok":    false,
+				"error": err.Error(),
+			})
+			return
+		}
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -226,6 +269,27 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	table := r.PathValue("table")
 	key := r.PathValue("key")
 
+	// MVCC snapshot read: ?at=N
+	if v := r.URL.Query().Get("at"); v != "" {
+		ver, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid 'at' version")
+			return
+		}
+		version, err := s.sm.GetAt(db, table, key, ver)
+		if err != nil {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Version", strconv.FormatUint(version.Index, 10))
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"value":   json.RawMessage(version.Value),
+			"version": version.Index,
+		})
+		return
+	}
+
 	doc, err := s.sm.Get(db, table, key)
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") {
@@ -236,7 +300,13 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Write(doc)
+	w.Header().Set("X-Version", strconv.FormatUint(doc.LatestVersion(), 10))
+	w.Header().Set("ETag", fmt.Sprintf("\"%d\"", doc.LatestVersion()))
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"value":      json.RawMessage(doc.Current.Value),
+		"version":    doc.LatestVersion(),
+		"created_at": doc.CreatedAt(),
+	})
 }
 
 // --- Status & debug ---
@@ -318,4 +388,212 @@ func (s *Server) Start(port int) error {
 	addr := fmt.Sprintf(":%d", port)
 	fmt.Printf("contrabass listening on %s\n", addr)
 	return http.ListenAndServe(addr, s.Handler())
+}
+
+// --- Transaction handlers (journal-driven: every TX op goes through log) ---
+
+func (s *Server) handleTxBegin(w http.ResponseWriter, r *http.Request) {
+	readVersion := s.log.LastIndex()
+	txID := readVersion + 1 // use next log index as TX ID (unique)
+
+	cmd := storage.Command{Op: "tx_begin", TxID: txID, ReadVersion: readVersion}
+	cmdBytes, _ := json.Marshal(cmd)
+	entry := s.log.Append(cmdBytes)
+	if s.wal != nil {
+		s.wal.Append(entry)
+	}
+
+	result, err := s.sm.Apply(cmd, entry.Index)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	// Track for GC watermark
+	s.txMgr.Register(txID, readVersion)
+
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) handleTxRead(w http.ResponseWriter, r *http.Request) {
+	txID, err := strconv.ParseUint(r.PathValue("txID"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tx ID")
+		return
+	}
+
+	var req struct {
+		Database string `json:"database"`
+		Table    string `json:"table"`
+		Key      string `json:"key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	// Reads don't go through log (no mutation) -- direct snapshot read
+	version, err := s.sm.TxRead(txID, req.Database, req.Table, req.Key)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"value":   json.RawMessage(version.Value),
+		"version": version.Index,
+	})
+}
+
+func (s *Server) handleTxWrite(w http.ResponseWriter, r *http.Request) {
+	txID, err := strconv.ParseUint(r.PathValue("txID"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tx ID")
+		return
+	}
+
+	var req struct {
+		Database string          `json:"database"`
+		Table    string          `json:"table"`
+		Key      string          `json:"key"`
+		Value    json.RawMessage `json:"value"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	// Journal the TX write
+	cmd := storage.Command{Op: "tx_write", TxID: txID, Database: req.Database, Table: req.Table, Key: req.Key, Value: req.Value}
+	cmdBytes, _ := json.Marshal(cmd)
+	entry := s.log.Append(cmdBytes)
+	if s.wal != nil {
+		s.wal.Append(entry)
+	}
+
+	result, err := s.sm.Apply(cmd, entry.Index)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) handleTxDelete(w http.ResponseWriter, r *http.Request) {
+	txID, err := strconv.ParseUint(r.PathValue("txID"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tx ID")
+		return
+	}
+
+	var req struct {
+		Database string `json:"database"`
+		Table    string `json:"table"`
+		Key      string `json:"key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	cmd := storage.Command{Op: "tx_delete", TxID: txID, Database: req.Database, Table: req.Table, Key: req.Key}
+	cmdBytes, _ := json.Marshal(cmd)
+	entry := s.log.Append(cmdBytes)
+	if s.wal != nil {
+		s.wal.Append(entry)
+	}
+
+	result, err := s.sm.Apply(cmd, entry.Index)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) handleTxCommit(w http.ResponseWriter, r *http.Request) {
+	txID, err := strconv.ParseUint(r.PathValue("txID"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tx ID")
+		return
+	}
+
+	// Journal the commit
+	cmd := storage.Command{Op: "tx_commit", TxID: txID}
+	cmdBytes, _ := json.Marshal(cmd)
+	entry := s.log.Append(cmdBytes)
+	if s.wal != nil {
+		s.wal.Append(entry)
+	}
+
+	result, err := s.sm.Apply(cmd, entry.Index)
+	if err != nil {
+		// Conflict
+		s.txMgr.Unregister(txID)
+		if _, ok := err.(*storage.ConflictError); ok {
+			writeJSON(w, http.StatusConflict, map[string]interface{}{
+				"ok":    false,
+				"error": "transaction conflict: " + err.Error(),
+				"tx_id": txID,
+			})
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	s.txMgr.Unregister(txID)
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) handleTxAbort(w http.ResponseWriter, r *http.Request) {
+	txID, err := strconv.ParseUint(r.PathValue("txID"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tx ID")
+		return
+	}
+
+	cmd := storage.Command{Op: "tx_abort", TxID: txID}
+	cmdBytes, _ := json.Marshal(cmd)
+	entry := s.log.Append(cmdBytes)
+	if s.wal != nil {
+		s.wal.Append(entry)
+	}
+
+	result, err := s.sm.Apply(cmd, entry.Index)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+
+	s.txMgr.Unregister(txID)
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) handleTxStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"active_transactions": s.txMgr.ActiveCount(),
+		"gc_watermark":        s.txMgr.Watermark(),
+	})
+}
+
+// --- GC handlers ---
+
+func (s *Server) handleGC(w http.ResponseWriter, r *http.Request) {
+	watermark := s.txMgr.Watermark()
+	removed := s.sm.RunGC(watermark)
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":        true,
+		"watermark": watermark,
+		"removed":   removed,
+	})
+}
+
+func (s *Server) handleGCStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"watermark":           s.txMgr.Watermark(),
+		"active_transactions": s.txMgr.ActiveCount(),
+	})
 }

@@ -87,16 +87,41 @@ func (s *ClusterServer) handlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.proposeAndRespond(w, storage.Command{
+	cmd := storage.Command{
 		Op: "put", Database: db, Table: table, Key: key, Value: body,
-	})
+	}
+
+	// Conditional write: ?if-version=N
+	if v := r.URL.Query().Get("if-version"); v != "" {
+		ver, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid if-version value")
+			return
+		}
+		cmd.IfVersion = &ver
+	}
+
+	s.proposeAndRespond(w, cmd)
 }
 
 func (s *ClusterServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 	db := r.PathValue("database")
 	table := r.PathValue("table")
 	key := r.PathValue("key")
-	s.proposeAndRespond(w, storage.Command{Op: "delete", Database: db, Table: table, Key: key})
+
+	cmd := storage.Command{Op: "delete", Database: db, Table: table, Key: key}
+
+	// Conditional delete: ?if-version=N
+	if v := r.URL.Query().Get("if-version"); v != "" {
+		ver, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid if-version value")
+			return
+		}
+		cmd.IfVersion = &ver
+	}
+
+	s.proposeAndRespond(w, cmd)
 }
 
 // proposeAndRespond submits via Raft and waits for commit.
@@ -211,7 +236,28 @@ func (s *ClusterServer) handleGet(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Default: read from local state machine (eventual consistency)
+	// MVCC snapshot read: ?at=N
+	if v := r.URL.Query().Get("at"); v != "" {
+		ver, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid 'at' version")
+			return
+		}
+		version, err := s.sm.GetAt(db, table, key, ver)
+		if err != nil {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Version", strconv.FormatUint(version.Index, 10))
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"value":   json.RawMessage(version.Value),
+			"version": version.Index,
+		})
+		return
+	}
+
+	// Default: read latest from local state machine
 	doc, err := s.sm.Get(db, table, key)
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") {
@@ -222,11 +268,17 @@ func (s *ClusterServer) handleGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Version", strconv.FormatUint(doc.LatestVersion(), 10))
+	w.Header().Set("ETag", fmt.Sprintf("\"%d\"", doc.LatestVersion()))
 	w.Header().Set("X-Consistency", "eventual")
 	if s.node.IsLeader() {
 		w.Header().Set("X-Consistency", "strong")
 	}
-	w.Write(doc)
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"value":      json.RawMessage(doc.Current.Value),
+		"version":    doc.LatestVersion(),
+		"created_at": doc.CreatedAt(),
+	})
 }
 
 // --- Status & debug ---
